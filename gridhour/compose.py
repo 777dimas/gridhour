@@ -10,14 +10,13 @@ from zoneinfo import ZoneInfo
 
 from . import plan
 from .canvas import Canvas
-from .grid import SLOT, WINDOW_SLOTS, floor_slot
+from .grid import SLOT_MINUTES, WINDOW, floor_slot, slot_duration
 from .themes import C, carbon_color, fuel_color, mix, price_color, score_color
 
 UK = ZoneInfo("Europe/London")
 EIGHTHS = " ▁▂▃▄▅▆▇█"
 GUTTER = 22
 MAX_W, MAX_H = 1000, 400        # a frame bigger than this is drawn at this size
-WINDOW = SLOT * WINDOW_SLOTS
 FUEL_NAMES = {"wind": "Wind", "solar": "Solar", "nuclear": "Nuclear", "gas": "Gas", "imports": "Imports",
               "biomass": "Biomass", "hydro": "Hydro", "coal": "Coal", "other": "Other"}
 
@@ -61,11 +60,17 @@ def tz_name(t):
 class Axis:
     """Maps screen columns of the timeline to times and back."""
 
-    def __init__(self, x0, width, start):
+    def __init__(self, x0, width, start, slot_minutes=SLOT_MINUTES):
         self.x0, self.w, self.start = x0, max(1, width), start
+        self.minutes = slot_minutes
+        self.step = slot_duration(slot_minutes)
+        self.count = WINDOW // self.step
+
+    def floor(self, t):
+        return floor_slot(t, self.minutes)
 
     def slot(self, col):
-        return min(WINDOW_SLOTS - 1, int((col + 0.5) * WINDOW_SLOTS / self.w))
+        return min(self.count - 1, int((col + 0.5) * self.count / self.w))
 
     def col(self, t):
         f = (t - self.start) / WINDOW
@@ -76,10 +81,10 @@ class Axis:
 
     def span(self, a, b):
         """Columns covering slots a..b inclusive. On a narrow screen there are fewer columns than
-        half hours, so a short window may own no column at all; it then gets the column where it
+        slots, so a short window may own no column at all; it then gets the column where it
         starts, rather than none (which used to crash the label next to it)."""
         cols = [c for c in range(self.w) if a <= self.slot(c) <= b]
-        return cols or [min(self.w - 1, a * self.w // WINDOW_SLOTS)]
+        return cols or [min(self.w - 1, a * self.w // self.count)]
 
 
 def nice_ceiling(v, floor):
@@ -107,7 +112,7 @@ def compose(W, H, st, now, live):
     wins = [plan.best_window(slots, sc, j, live) for j in st.jobs]
     compact = st.compact == "on" or (st.compact == "auto" and (W < 80 or H < 22))
     draw_top(cv, st, fc, now, live, W)
-    axis = Axis(GUTTER, W - GUTTER - 1, slots[0].start if slots else floor_slot(now))
+    axis = Axis(GUTTER, W - GUTTER - 1, slots[0].start if slots else floor_slot(now, fc.slot_minutes), fc.slot_minutes)
     cur = fc.at(now)
     win = wins[st.sel] if wins and st.sel < len(wins) else None
     y = 1
@@ -179,7 +184,7 @@ def draw_top(cv, st, fc, now, live, W):
     lt = now.astimezone(UK)
     clock = hm(now, st.h12) + " " + lt.tzname()
     if st.frozen:
-        d = now - floor_slot(live)
+        d = now - floor_slot(live, fc.slot_minutes)
         sign = "+" if d >= timedelta(0) else "-"
         clock = "%s%s → %s" % (sign, plan.fmt_in(abs(d)).replace("now", "0m"), clock)
         cfg, cbg = C.INK, C.AMBER
@@ -233,8 +238,8 @@ def draw_chart(cv, y0, axis, slots, hc, hp, win, now, live, h12, agile=True):
     prices = [abs(s.price) for s in slots if s.price is not None]
     pmax = nice_ceiling(max(prices), 10) if prices else 10
     win_cols = {c for c in range(axis.w) if win.covers(axis.slot(c))} if win else set()
-    cur_col = axis.col(floor_slot(now))
-    now_col = axis.col(floor_slot(live))
+    cur_col = axis.col(axis.floor(now))
+    now_col = axis.col(axis.floor(live))
     win_bg = mix(C.BG, C.CLEAN, 0.08)
     axis_y = y0 + hc
     # gutter labels
@@ -249,7 +254,7 @@ def draw_chart(cv, y0, axis, slots, hc, hp, win, now, live, h12, agile=True):
     for c in range(axis.w):
         x = x0 + c
         s = slots[axis.slot(c)]
-        past = s.start < floor_slot(live)
+        past = s.start < axis.floor(live)
         bg = C.SEL_BG if c == cur_col else (win_bg if c in win_cols else C.BG)
         for r in range(hc):
             cv.fill(x, y0 + r, 1, bg)
@@ -336,9 +341,9 @@ def hour_ticks(cv, y, axis, h12, small=False):
         occupied.update(range(c, c + len(label)))
 
     # Keep labels separate and near the transition; omit a mark if cramped.
-    for k in range(1, WINDOW_SLOTS):
-        t = axis.start + SLOT * k
-        if tz_name(t) != tz_name(t - SLOT):
+    for k in range(1, axis.count):
+        t = axis.start + axis.step * k
+        if tz_name(t) != tz_name(t - axis.step):
             c = axis.col(t)
             if c is not None:
                 label = tz_name(t)
@@ -351,7 +356,7 @@ def hour_ticks(cv, y, axis, h12, small=False):
 
 
 def cursor_row(cv, y, axis, now, live, h12):
-    c = axis.col(floor_slot(now))
+    c = axis.col(axis.floor(now))
     if c is None:
         return
     label = "↑ " + hm(now, h12)
@@ -413,7 +418,7 @@ def fuel_row(cv, y, axis, slots, fuel, cur, now, live):
             cells.append((C.BAR_BG, None))
         else:
             c = mix(C.BAR_BG, col, 0.12 + 0.88 * v / top)
-            cells.append((mix(c, C.BG, 0.55) if s.end <= floor_slot(live) else c, None))
+            cells.append((mix(c, C.BG, 0.55) if s.end <= floor_slot(live, s.minutes) else c, None))
     v = (cur.mix or {}).get(fuel) if cur else None
     return strip_row(cv, y, axis, FUEL_NAMES.get(fuel, fuel.title()), "–" if v is None else "%d%%" % round(v),
                      cells, now, live, col)
@@ -423,7 +428,7 @@ def carbon_strip(slots, live):
     out = []
     for s in slots:
         c = carbon_color(s.carbon) if s.carbon is not None else C.BAR_BG
-        out.append((mix(c, C.BG, 0.6) if s.end <= floor_slot(live) else c, None))
+        out.append((mix(c, C.BG, 0.6) if s.end <= floor_slot(live, s.minutes) else c, None))
     return out
 
 
@@ -431,7 +436,7 @@ def price_strip(slots, live):
     out = []
     for s in slots:
         c = price_color(s.price) if s.price is not None else C.BAR_BG
-        out.append((mix(c, C.BG, 0.6) if s.end <= floor_slot(live) else c, None))
+        out.append((mix(c, C.BG, 0.6) if s.end <= floor_slot(live, s.minutes) else c, None))
     return out
 
 
@@ -441,7 +446,7 @@ def strip_row(cv, y, axis, label, value, cells, now, live, label_color, sel=Fals
         cv.put(0, y, "▌", C.ACCENT)
     cv.put(3, y, label[:GUTTER - 11], C.WHITE if sel else label_color, None, sel)
     cv.put(GUTTER - 2 - len(value), y, value, C.ACCENT if sel else C.TEXT, None, sel)
-    cur_col = axis.col(floor_slot(now))
+    cur_col = axis.col(axis.floor(now))
     # bars three quarters high, so the rows stand apart instead of merging into one block
     for c in range(axis.w):
         color, ch = cells[axis.slot(c)]
@@ -461,7 +466,7 @@ def draw_jobs(cv, y, axis, st, slots, sc, wins, mode, now, live, room):
     if st.mode != mode:
         cv.put(len(title) + 4, y, " (no prices, so carbon only) ", C.AMBER)
     y += 1
-    now_slot = floor_slot(live)
+    now_slot = axis.floor(live)
     for i, (job, win) in enumerate(zip(st.jobs, wins, strict=True)):
         if room <= 1:
             break
@@ -478,8 +483,8 @@ def draw_jobs(cv, y, axis, st, slots, sc, wins, mode, now, live, room):
         strip_row(cv, y, axis, job.name, plan.fmt_duration(job.minutes), cells, now, live,
                   C.WHITE if sel else C.TEXT, sel)
         due = plan.deadline_at(job, live)
-        due_col = axis.col(due - SLOT) if due else None
-        if due_col is not None and due_col != axis.col(floor_slot(now)):
+        due_col = axis.col(due - axis.step) if due else None
+        if due_col is not None and due_col != axis.col(axis.floor(now)):
             cv.put(axis.x0 + due_col, y, "┤", C.AMBER, C.BG, True)     # last half hour before the deadline
         if win:
             label_window(cv, y, axis, win, st.h12, live)
@@ -583,11 +588,11 @@ def data_age(fc, live):
 
 
 HELP = [
-    ("← →", "move the cursor 30 minutes (Shift or H L: 2 hours)"),
+    ("← →", "move the cursor %d minutes (Shift or H L: 2 hours)" % SLOT_MINUTES),
     ("Home End", "start and end of the forecast"),
     ("r", "back to now"),
     ("↑ ↓ j k", "select a job"),
-    ("+ -", "make the selected job 30 minutes longer or shorter"),
+    ("+ -", "make the selected job %d minutes longer or shorter" % SLOT_MINUTES),
     ("a d", "add a job (EV 4h by 07:00 split), delete one"),
     ("b s", "selected job: finish-by time, may run in pieces"),
     ("Enter", "jump the cursor to the selected job's best window"),

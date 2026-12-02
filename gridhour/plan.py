@@ -1,9 +1,9 @@
-"""Scoring half-hour slots and finding the best window to run a job.
+"""Scoring equal-duration forecast slots and finding the best window to run a job.
 
 A job is a name and a duration, optionally with a deadline ("by 07:00") and permission to run in
 pieces ("split"). Each slot gets a score from 0 (best in the window) to 1 (worst), from carbon,
 price or both. The best window is the set of slots with the lowest mean score that starts no
-earlier than the current half hour, ends by the deadline if there is one, and is one continuous
+earlier than the current slot, ends by the deadline if there is one, and is one continuous
 run unless the job may be split.
 """
 import re
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .grid import SLOT, floor_slot
+from .grid import SLOT_MINUTES
 from .safe import label
 
 UK = ZoneInfo("Europe/London")
@@ -29,7 +29,10 @@ class Job:
 
     @property
     def slots(self):
-        return max(1, -(-self.minutes // 30))
+        return self.slots_for(SLOT_MINUTES)
+
+    def slots_for(self, minutes):
+        return max(1, -(-self.minutes // minutes))
 
     def to_json(self):
         out = {"name": self.name, "minutes": self.minutes}
@@ -90,8 +93,8 @@ def parse_duration(text):
     mins = float(m.group(1) or 0) * 60 + int(m.group(2) or 0)
     if m.group(1) is None and m.group(2) and not s.endswith(("m", "min")) and int(m.group(2)) <= 12:
         mins = int(m.group(2)) * 60            # a bare small number means hours
-    mins = int(-(-mins // 30) * 30)
-    if not 30 <= mins <= 24 * 60:
+    mins = int(-(-mins // SLOT_MINUTES) * SLOT_MINUTES)
+    if not SLOT_MINUTES <= mins <= 24 * 60:
         raise ValueError("a job runs between 30 minutes and 24 hours")
     return mins
 
@@ -109,7 +112,7 @@ def parse_clock(text):
         h = h % 12 + (12 if ampm == "pm" else 0)
     elif m.group(2) is None:
         raise ValueError("give the deadline as 07:00 or 7am")
-    if h > 23 or mins > 59 or mins % 30:
+    if h > 23 or mins > 59 or mins % SLOT_MINUTES:
         raise ValueError("a deadline is on the hour or half hour, e.g. 07:00 or 06:30")
     return "%02d:%02d" % (h, mins)
 
@@ -196,22 +199,21 @@ def _mean(vals):
 
 
 def now_index(slots, now):
-    t = floor_slot(now)
     for i, s in enumerate(slots):
-        if s.start == t:
+        if s.start <= now < s.end:
             return i
     return 0 if slots and now < slots[0].start else len(slots)
 
 
 def best_window(slots, sc, job, now):
-    """The best-scoring slots for ``job``: from the current half hour on, finished by the deadline
+    """The best-scoring slots for ``job``: from the current slot on, finished by the deadline
     if there is one, and one continuous run unless the job may be split."""
-    n = job.slots
+    n = job.slots_for(slots[0].minutes if slots else SLOT_MINUTES)
     first = now_index(slots, now)
     deadline = deadline_at(job, now)
     limit = len(slots)
     if deadline is not None:
-        limit = sum(1 for s in slots if s.start + SLOT <= deadline)
+        limit = sum(1 for s in slots if s.end <= deadline)
     best = None                                 # the best continuous run
     for i in range(first, limit - n + 1):
         run = sc[i:i + n]
@@ -233,18 +235,18 @@ def best_window(slots, sc, job, now):
         return None
     picked = [slots[k] for k in chosen]
     return Window(job, chosen[0], chosen[-1], mean, _mean([s.carbon for s in picked]),
-                  _mean([s.price for s in picked]), picked[0].start, picked[-1].start + SLOT, chosen)
+                  _mean([s.price for s in picked]), picked[0].start, picked[-1].end, chosen)
 
 
 def window_now(slots, job, now):
     """Mean carbon and price if the job started right now (for 'saves 40%')."""
     i = now_index(slots, now)
-    run = slots[i:i + job.slots]
+    run = slots[i:i + job.slots_for(slots[0].minutes if slots else SLOT_MINUTES)]
     return _mean([s.carbon for s in run]), _mean([s.price for s in run])
 
 
 def next_green(slots, now):
-    """(slot, is_now) for the first green slot from the current half hour on, or None."""
+    """(slot, is_now) for the first green slot from the current slot on, or None."""
     i = now_index(slots, now)
     for j in range(i, len(slots)):
         if slots[j].green:
