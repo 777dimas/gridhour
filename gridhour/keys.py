@@ -1,6 +1,8 @@
 """Every key press ends up here. Returns "quit", "fetch" (reload, cache allowed), "refetch" or None."""
+from datetime import timedelta
+
 from . import plan
-from .grid import SLOT, floor_slot, normalize_postcode, normalize_tariff, tariff_name
+from .grid import floor_slot, normalize_postcode, normalize_tariff, tariff_name
 from .safe import label
 from .themes import THEME_ORDER, C, apply_theme
 
@@ -13,9 +15,9 @@ def _scrub(st, live, delta=None, to=None):
     slots = st.fc.slots
     if not slots:
         return
-    base = st.frozen or floor_slot(live)
+    base = st.frozen or floor_slot(live, st.fc.slot_minutes)
     t = to if to is not None else base + delta
-    t = max(slots[0].start, min(slots[-1].start, floor_slot(t)))
+    t = max(slots[0].start, min(slots[-1].start, floor_slot(t, st.fc.slot_minutes)))
     st.frozen = t
 
 
@@ -30,13 +32,13 @@ def handle_key(st, k, live):
     if k == "\x1b":
         st.frozen = None
     elif k in (LEFT, "h"):
-        _scrub(st, live, -SLOT)
+        _scrub(st, live, -st.fc.slot)
     elif k in (RIGHT, "l"):
-        _scrub(st, live, SLOT)
+        _scrub(st, live, st.fc.slot)
     elif k in (S_LEFT, "H"):
-        _scrub(st, live, -SLOT * 4)
+        _scrub(st, live, -timedelta(hours=2))
     elif k in (S_RIGHT, "L"):
-        _scrub(st, live, SLOT * 4)
+        _scrub(st, live, timedelta(hours=2))
     elif k in HOME:
         _scrub(st, live, to=st.fc.slots[0].start if st.fc.slots else None)
     elif k in END:
@@ -48,9 +50,9 @@ def handle_key(st, k, live):
     elif k in (DOWN, "j"):
         st.sel = min(len(st.jobs) - 1, st.sel + 1)
     elif k in ("+", "="):
-        _resize_job(st, 30)
+        _resize_job(st, st.fc.slot_minutes)
     elif k in ("-", "_"):
-        _resize_job(st, -30)
+        _resize_job(st, -st.fc.slot_minutes)
     elif k in ("\r", "\n"):
         sc = plan.scores(st.fc.slots, st.mode)
         w = plan.best_window(st.fc.slots, sc, st.job, live) if st.job else None
@@ -111,7 +113,7 @@ def _resize_job(st, delta):
     job = st.job
     if not job:
         return
-    job.minutes = max(30, min(24 * 60, job.minutes + delta))
+    job.minutes = max(st.fc.slot_minutes, min(24 * 60, job.minutes + delta))
     st.save()
 
 

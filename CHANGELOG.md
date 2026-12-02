@@ -5,6 +5,10 @@ and the project uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Make forecast cadence explicit for slot timing, planning, the axis and cache isolation; UK defaults stay unchanged.
+
+
 ## [0.6.0] - 2026-11-01
 
 ### Added

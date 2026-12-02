@@ -4,7 +4,7 @@ import os
 import time
 from dataclasses import replace
 
-from .grid import GSP_REGION, REGIONS, Forecast, normalize_postcode, normalize_tariff, number
+from .grid import GSP_REGION, REGIONS, SLOT_MINUTES, Forecast, normalize_postcode, normalize_tariff, number
 from .notify import Notifier
 from .plan import DEFAULT_JOBS, MODES, Job, parse_clock
 from .safe import atomic_write, label
@@ -102,7 +102,7 @@ def state_from_config():
     for j in raw[:MAX_JOBS] if isinstance(raw, list) else []:
         try:
             name = label(j["name"], 18)
-            minutes = int(number(j["minutes"], 30, 24 * 60)) // 30 * 30
+            minutes = int(number(j["minutes"], SLOT_MINUTES, 24 * 60)) // SLOT_MINUTES * SLOT_MINUTES
             deadline = parse_clock(j["deadline"]) if isinstance(j.get("deadline"), str) else None
         except (KeyError, TypeError, ValueError, AttributeError):
             continue

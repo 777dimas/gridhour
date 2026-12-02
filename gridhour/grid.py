@@ -23,10 +23,12 @@ CARBON_API = "https://api.carbonintensity.org.uk"
 OCTOPUS_API = "https://api.octopus.energy/v1"
 FALLBACK_AGILE = "AGILE-24-10-01"
 AGILE_PRODUCTS_URL = "https://api.octopus.energy/v1/products/?brand=OCTOPUS_ENERGY&is_variable=true&page_size=100"
-SLOT = timedelta(minutes=30)
-WINDOW_SLOTS = 96               # 48 hours
+SLOT_MINUTES = 30
+SLOT = timedelta(minutes=SLOT_MINUTES)
+WINDOW = timedelta(hours=48)
+WINDOW_SLOTS = WINDOW // SLOT
 PAST = timedelta(hours=2)       # how much of the timeline lies before now
-MAX_AGE = 30 * 60               # seconds before cached data is refetched
+MAX_AGE = 30 * 60               # UK cache policy; independent of forecast slot resolution
 MAX_BYTES = 4 * 1024 * 1024     # a 48 hour forecast is about 40 kB; anything this big is not one
 DEADLINE = 25                   # seconds for a whole request, however slowly the bytes trickle in
 MAX_ROWS = 2000                 # rows looked at in one response
@@ -52,17 +54,28 @@ GSP_REGION = {gsp: rid for rid, (_, gsp) in REGIONS.items() if gsp}
 GREEN_INDEX = ("very low", "low")
 
 
+def slot_duration(minutes):
+    """A whole-minute cadence that tiles an hour (UK defaults to 30)."""
+    if type(minutes) is not int or minutes <= 0 or minutes > 60 or 60 % minutes:
+        raise ValueError("slot minutes must be a positive divisor of 60")
+    return timedelta(minutes=minutes)
+
+
 @dataclass
 class Slot:
-    start: datetime                 # UTC, on a half hour
+    start: datetime                 # UTC, aligned to the forecast cadence
     carbon: int = None              # gCO2/kWh
     index: str = None               # "very low" ... "very high", as the API grades it
     mix: dict = None                # fuel -> percent
     price: float = None             # p/kWh including VAT
+    minutes: int = SLOT_MINUTES
+
+    def __post_init__(self):
+        slot_duration(self.minutes)
 
     @property
     def end(self):
-        return self.start + SLOT
+        return self.start + slot_duration(self.minutes)
 
     @property
     def green(self):
@@ -80,6 +93,16 @@ class Forecast:
     slots: list = field(default_factory=list)
     fetched: float = 0.0            # unix time of the oldest data shown
     errors: list = field(default_factory=list)
+    slot_minutes: int = SLOT_MINUTES
+
+    def __post_init__(self):
+        slot_duration(self.slot_minutes)
+        if any(s.minutes != self.slot_minutes for s in self.slots):
+            raise ValueError("forecast slots must share its cadence")
+
+    @property
+    def slot(self):
+        return slot_duration(self.slot_minutes)
 
     def at(self, t):
         """The slot that contains ``t``, or None."""
@@ -204,8 +227,9 @@ def tariff_name(product):
 
 # ---------------------------------------------------------------- time
 
-def floor_slot(t):
-    return t.replace(minute=t.minute - t.minute % 30, second=0, microsecond=0)
+def floor_slot(t, minutes=SLOT_MINUTES):
+    slot_duration(minutes)
+    return t.replace(minute=t.minute - t.minute % minutes, second=0, microsecond=0)
 
 
 def window_start(now):
@@ -346,12 +370,14 @@ def pick_agile(doc):
     return codes[-1] if codes else FALLBACK_AGILE
 
 
-def build_slots(start, carbon, prices, n=WINDOW_SLOTS):
+def build_slots(start, carbon, prices, n=None, slot_minutes=SLOT_MINUTES):
+    step = slot_duration(slot_minutes)
+    n = WINDOW // step if n is None else n
     slots = []
     for i in range(n):
-        t = start + SLOT * i
+        t = start + step * i
         g, idx, mix = carbon.get(t, (None, None, None))
-        slots.append(Slot(t, g, idx, mix, prices.get(t)))
+        slots.append(Slot(t, g, idx, mix, prices.get(t), slot_minutes))
     return slots
 
 
@@ -472,10 +498,15 @@ FETCH_ERRORS = (urllib.error.URLError, OSError, ValueError, http.client.HTTPExce
                 OverflowError)
 
 
-def cached_json(key, url, parse, max_age=MAX_AGE, force=False, fetch=None, cache_only=False):
+def cached_json(key, url, parse, max_age=MAX_AGE, force=False, fetch=None, cache_only=False,
+                slot_minutes=SLOT_MINUTES):
     """(fetched_at, parsed, error). A response is parsed before it is cached, so a broken one is
     never stored; a cache entry that no longer parses counts as missing. Falls back to a stale
-    cache when the network fails."""
+    cache when the network fails. Non-UK cadences use separate keys; max_age stays explicit."""
+    slot_duration(slot_minutes)
+    # Preserve existing UK cache paths; other cadences must never reuse their documents.
+    if slot_minutes != SLOT_MINUTES:
+        key += "-m%d" % slot_minutes
     at, doc = _read_cache(key)
     parsed = None
     if doc is not None:
@@ -566,9 +597,9 @@ def load(now, postcode=None, region_id=None, gsp=None, prices=True, force=False,
         # Octopus lists a fixed tariff's rates only up to today, so ask from a couple of days back
         # to have whole earlier days to repeat forward
         since = start if agile else start - timedelta(days=2)
-        rat, parsed, rerr = cached_json(key, prices_url(product, fc.gsp, since, end + SLOT * 48),
+        rat, parsed, rerr = cached_json(key, prices_url(product, fc.gsp, since, end + timedelta(days=1)),
                                         lambda doc: parse_prices(doc, start - timedelta(days=REPEAT_DAYS),
-                                                                 end + SLOT * 48),
+                                                                 end + timedelta(days=1)),
                                         force=force, fetch=refresh_fetch, cache_only=timed_out)
         if parsed is not None:
             price_map = parsed if agile else repeat_daily(parsed, start, end)
